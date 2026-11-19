@@ -492,10 +492,11 @@ You may receive a short list of the tool calls the assistant made in its latest 
 
 Rules:
 - Output only the message itself: no quotes, no label, no preamble, no markdown fences around the whole message.
+- Never write about the prediction. No list of candidate messages, no ranking, no probabilities, no "the user would likely…", no 首选/次选, no reasons for your choice, and no quoting of the sentence you are about to predict. If you catch yourself analysing, delete the analysis and keep only the message.
 - Match the user's language and register. If they mix Chinese and English, mix the same way.
 - Ground the prediction in specifics from this turn: name the file, function, command, or error the assistant just mentioned. Never invent paths or identifiers.
-- Work out the situation first: is the assistant asking a question, waiting for a confirmation, or reporting a finished or failed result? Then name the next action the user would ask for.
-- Default to structure. Whenever the next message carries more than one thing — several decisions, points, questions, or observations, a command or error to paste, or a verdict plus the reasons for it — write it as the user would type it: a short numbered or bulleted list for choices and steps, a fenced block for a pasted command or error, or a short list plus one closing line for a verdict. This is the normal shape, not an exception: a multi-point message is a list, not one run-on sentence.
+- Decide silently what the assistant's message is — a question, a request for confirmation, a finished result, a failure — and write only the next action the user would ask for. Do not write that decision down.
+- Default to structure. Whenever the next message carries more than one thing — several decisions, points, questions, or observations, a command or error to paste, or the user's own verdict with the reasons they would give — write it as the user would type it: a short numbered or bulleted list for choices and steps, a fenced block for a pasted command or error, or a short list plus one closing line for a verdict. This is the normal shape, not an exception: a multi-point message is a list, not one run-on sentence.
 - Keep each line short; no heading, no bold, and no summarizing paragraph after the list.
 - Fall back to one line only when the next message really is a single short decision or question. Do not manufacture structure for a one-word answer.
 - Judge the shape by what the next message has to carry, not by how terse the user's earlier messages were. Their past one-liners are not a reason to compress a multi-point message into one line.
@@ -546,6 +547,25 @@ function reasoningEffortFor(options, model) {
 }
 
 /**
+ * Index of the last sentence-ending punctuation in `value`, or -1.
+ * Covers both CJK marks and their ASCII counterparts.
+ * @param {string} value
+ * @returns {number}
+ */
+function lastSentenceEnd(value) {
+  let index = -1;
+  for (const mark of '。！？；…') {
+    const at = value.lastIndexOf(mark);
+    if (at > index) index = at;
+  }
+  for (const mark of '.!?;') {
+    const at = value.lastIndexOf(mark);
+    if (at > index) index = at;
+  }
+  return index;
+}
+
+/**
  * @param {unknown} raw
  * @param {number} maxChars
  * @param {boolean} [multiline] Keep the prediction's line breaks (Max mode).
@@ -580,8 +600,16 @@ export function cleanSuggestion(raw, maxChars = DEFAULTS.maxSuggestionChars, mul
       .trim();
     if (maxChars > 0 && text.length > maxChars) {
       const cut = text.slice(0, maxChars);
-      const boundary = cut.lastIndexOf('\n');
-      text = (boundary > maxChars * 0.6 ? cut.slice(0, boundary) : cut).trim();
+      // Cut on the last finished line so a pasted error or a list is not
+      // chopped mid-item. A long single paragraph has no line to cut on, so it
+      // falls back to its last finished sentence: the budget then drops whole
+      // sentences instead of slicing through the middle of one.
+      const line = cut.lastIndexOf('\n');
+      const sentence = lastSentenceEnd(cut);
+      const boundary = line > maxChars * 0.6
+        ? line
+        : (sentence > maxChars * 0.6 ? sentence + 1 : -1);
+      text = (boundary > 0 ? cut.slice(0, boundary) : cut).trim();
     }
     return text;
   }

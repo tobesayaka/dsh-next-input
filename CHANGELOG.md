@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.3
+
+- **The prediction no longer writes its own analysis into the ghost.** On a turn with several plausible next messages the model sometimes answered with a ranked deliberation — `首选（约 40%）`, `理由：…`, quoted candidate messages — instead of the message itself, so the ghost showed something that read like its thinking. The hidden reasoning channel was never involved: that text was the model's answer. The prompt now forbids it outright — no candidate list, no ranking, no probabilities, no reasons for the choice, no quoting the sentence being predicted — and the situation is decided silently instead of being "worked out" in the visible reply.
+- **A truncated multiline prediction now ends on a finished sentence.** The character budget used to cut on a line boundary only, so a long single paragraph was sliced mid-sentence; when no line boundary is late enough the cut now falls back to the last finished sentence, dropping whole sentences instead of stopping mid-clause. A prediction without any punctuation still ends at the raw budget.
+
 ## 1.1.2
 
 - **A prediction longer than the composer can be scrolled again.** Past the input box's 14-line cap the ghost was clipped and a scrollbar appeared, but every attempt to scroll — wheel, trackpad, or dragging the bar — snapped straight back to the top. The room reserved for the prediction was keyed on the ghost's measured position, which changes on every scroll tick, so each scroll tore the reservation down and rebuilt it; the teardown collapsed the content for one layout pass, and the browser reset the scroll offset to zero. The reservation now tracks only whether the ghost is placed and is never removed between two identical measurements, so the scroll position holds and the last line stays reachable.
