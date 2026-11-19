@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.4
+
+- **The prediction is read out of a JSON object instead of free text.** Asking for "the message only" in prose did not stop the model from answering with its own deliberation — a label, a quoted candidate, then `理由：` and numbered reasons — which landed in the ghost unchanged. The Max-mode prompt now asks for exactly one object, `{"next": "<message>"}`, and the Host reads the message out of any `{"next": string}` object in the reply, tolerating a fenced block or an analysis in front of it. The last matching object wins, because an analysis that quotes an earlier guess puts the real answer after it. A reply with no such object still falls back to the plain text, so a model that ignores the contract behaves exactly as it did before.
+- Line breaks inside the message survive: the string may carry escaped `\n`, and a model that writes a real newline inside the string is accepted too rather than having the wrapper shown as the prediction.
+- Reasoning stays out of the ghost either way. The two channels are separate and the Host only reads text deltas; 1.1.3 removed the prompt line that invited the model to write its own "work out the situation" step, and this release makes the answer machine-readable so a relapse cannot reach the ghost.
+
 ## 1.1.3
 
 - **The prediction no longer writes its own analysis into the ghost.** On a turn with several plausible next messages the model sometimes answered with a ranked deliberation — `首选（约 40%）`, `理由：…`, quoted candidate messages — instead of the message itself, so the ghost showed something that read like its thinking. The hidden reasoning channel was never involved: that text was the model's answer. The prompt now forbids it outright — no candidate list, no ranking, no probabilities, no reasons for the choice, no quoting the sentence being predicted — and the situation is decided silently instead of being "worked out" in the visible reply.
