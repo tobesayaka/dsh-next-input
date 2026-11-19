@@ -26,6 +26,26 @@ test('caps the suggestion without cutting a word when possible', () => {
   assert.equal(result, 'alpha beta gamma');
 });
 
+test('a long single paragraph is cut at a sentence end, not mid-sentence', () => {
+  const sentence = '这是一个很长的说明句子，用来测试截断是否落在句末而不是句中。';
+  const source = sentence.repeat(20);
+  const result = cleanSuggestion(source, 400, true);
+  assert.ok(result.length <= 400);
+  assert.ok(source.startsWith(result), 'the cut keeps a prefix of the prediction');
+  assert.match(result, /[。！？；]$/u, 'the budget drops whole sentences');
+});
+
+test('a long list is still cut between items', () => {
+  const items = Array.from({ length: 12 }, (_, i) => `${i + 1}. 第 ${i + 1} 条说明文字，用来把这段预测撑过预算。`);
+  const source = items.join('\n');
+  const result = cleanSuggestion(source, 120, true);
+  assert.ok(result.length <= 120);
+  assert.ok(source.startsWith(result + '\n'), 'the cut lands between two items');
+  for (const [index, line] of result.split('\n').entries()) {
+    assert.equal(line, items[index], 'every surviving line is a whole item');
+  }
+});
+
 test('empty model output stays empty', () => {
   assert.equal(cleanSuggestion('   \n\t'), '');
   assert.equal(cleanSuggestion(null), '');

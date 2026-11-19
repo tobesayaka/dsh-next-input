@@ -633,12 +633,15 @@ test('Max mode sends the next prompt and stops pinning the lowest effort', async
   assert.equal(calls.length, 1);
   // 'model' means "let the provider decide", so no effort is requested.
   assert.equal(calls[0].reasoningEffort, undefined);
-  // The prompt states the situation first and asks for structure when the next
-  // message carries more than one point, instead of capping the reply's length.
-  assert.match(calls[0].options.system, /Work out the situation first/u);
+  // The prompt decides the situation silently and asks for structure when the
+  // next message carries more than one point, instead of capping the reply's
+  // length. It also forbids writing the prediction's own analysis out loud.
+  assert.match(calls[0].options.system, /Decide silently/u);
+  assert.match(calls[0].options.system, /Never write about the prediction/u);
   assert.match(calls[0].options.system, /numbered or bulleted list/u);
   assert.match(calls[0].options.system, /Do not manufacture structure for a one-word answer/u);
   assert.doesNotMatch(calls[0].options.system, /Keep it short: one or two sentences/u);
+  assert.doesNotMatch(calls[0].options.system, /Work out the situation first/u);
 });
 
 test('Max mode keeps a multiline prediction on a line boundary', async () => {
