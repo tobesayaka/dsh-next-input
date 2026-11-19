@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { cleanSuggestion } from '../src/index.js';
+import { cleanSuggestion, extractSuggestion } from '../src/index.js';
 
 test('keeps a short plain prediction', () => {
   assert.equal(cleanSuggestion('Run the tests again.'), 'Run the tests again.');
@@ -49,4 +49,39 @@ test('a long list is still cut between items', () => {
 test('empty model output stays empty', () => {
   assert.equal(cleanSuggestion('   \n\t'), '');
   assert.equal(cleanSuggestion(null), '');
+});
+
+test('reads the message out of the JSON contract', () => {
+  assert.equal(extractSuggestion('{"next": "跑一下单测"}'), '跑一下单测');
+  assert.equal(extractSuggestion('```json\n{"next": "跑一下单测"}\n```'), '跑一下单测');
+  assert.equal(extractSuggestion('{"next":"跑一下单测"}'), '跑一下单测');
+});
+
+test('tolerates an analysis before the object, and takes the last one', () => {
+  assert.equal(extractSuggestion('让我想想。\n\n{"next": "跑一下单测"}'), '跑一下单测');
+  assert.equal(
+    extractSuggestion('{"next": "先跑单测"}\n或者\n{"next": "先补文档"}'),
+    '先补文档',
+    'an analysis that quotes an earlier guess puts the real answer last',
+  );
+});
+
+test('keeps line breaks out of the JSON string', () => {
+  assert.equal(extractSuggestion('{"next": "1. 跑单测\\n2. 补文档"}'), '1. 跑单测\n2. 补文档');
+  // A real newline is not valid JSON; the shape is still recognised.
+  assert.equal(extractSuggestion('{"next": "1. 跑单测\n2. 补文档"}'), '1. 跑单测\n2. 补文档');
+});
+
+test('braces inside the message do not close the object early', () => {
+  assert.equal(extractSuggestion('{"next": "改 run.sh 里的 {a} 占位"}'), '改 run.sh 里的 {a} 占位');
+});
+
+test('a reply without the object falls back to the plain text', () => {
+  assert.equal(extractSuggestion('跑一下单测'), '跑一下单测');
+  assert.equal(extractSuggestion('{"next": "跑一下'), '{"next": "跑一下');
+  assert.equal(extractSuggestion(''), '');
+});
+
+test('an empty next means no suggestion', () => {
+  assert.equal(extractSuggestion('{"next": ""}'), '');
 });
