@@ -9,8 +9,8 @@ in the empty composer, and lets the user accept it with **Tab**.
 ## What it does
 
 - Watches the current Session after a turn settles.
-- Reads only human and assistant text from the loaded event window; Max mode can
-  add a summary of that turn's tool calls (see [Max mode](#max-mode)).
+- Reads human and assistant text from the loaded event window. Max mode also
+  considers session stage and can add a tool summary (see [Max mode](#max-mode)).
 - Uses the model selected in the conversation (falling back to the route that
   produced the latest assistant answer), or an optional fixed prediction route.
 - Caches predictions on the Host by `sessionId + answerKey`, so switching
@@ -165,6 +165,21 @@ off, all of them are hidden and only the switch itself shows — they have no ef
 then, and hiding them says that more clearly than a column of greyed-out controls.
 The choices you saved stay stored and come back when you switch it on again.
 
+**Session stage is automatic in Max mode.** Both prompt variants use the latest
+exchange first and the following signals to choose between plausible next steps:
+
+- Plan mode favours constraints, alternatives and revisions, not presumed approval.
+- An active goal favours concrete unfinished work. A paused goal does not imply
+  resuming it, a blocked one favours known obstacles, and a completed one favours
+  verification or follow-up.
+- While an approval, question or plan review awaits your response in this session,
+  predictions are cancelled, the ghost disappears and the manual button is disabled.
+  Normal eligibility resumes when the interaction ends. A stage change alone does
+  not spend another model call or restore a suggestion from a different stage.
+
+The predictor adds fixed hints to the existing request. It does not fetch or add
+the plan text, goal objective, blocked reason or pending request contents.
+
 | Sub-switch | Key | What it changes |
 |---|---|---|
 | Tool activity | `includeToolActivity` | Adds a summary of the latest turn's tool calls to the prediction request. Files are listed by path and deduplicated, commands keep the most recent four with a count of the rest, failures are marked `[failed]`. Absolute paths are shortened to their last two segments so they match how the transcript names files. Capped at 1200 characters and cut on a line boundary. |
@@ -191,13 +206,9 @@ The timeout (`timeoutMs`, default 20000 ms) is **not** a budget: it lives
 outside this section, always applies, and keeps capping the whole prediction,
 retry included.
 
-**Packing happens in the browser.** The client reads these values once, when the
-composer overlay mounts, and caches them. So:
+**Packing happens in the browser.** The composer reads these settings on mount.
+Saving or resetting them on the same page updates the next prediction immediately.
 
-- The prompt, reasoning-effort, retry, multiline, and tool-activity changes
-  apply to the next prediction immediately after **Save**.
-- Changing `smartPack`, `includeToolActivity`, or either context budget needs a
-  **page refresh** before it affects what the client sends.
 - If that one read fails, every prediction falls back to the pre-Max behaviour
   rather than breaking.
 - With Max mode off the client still packs a fixed 7000 characters / 24
@@ -322,10 +333,9 @@ plugin row or turn off `predictOnActivate` to stop the extra calls.
   plugin, then reopen Settings → Plugins.
 - **Prediction never appears:** check that the composer is empty, the Session is
   idle, and `llm.listProviders()` still contains the selected route.
-- **Max mode seems to do nothing:** its settings are hidden while the master
-  switch is off, so check that it is on first. If you changed `smartPack` or
-  `includeToolActivity`, refresh the page — those two are read once when the
-  composer mounts.
+- **Max mode seems to do nothing:** make sure the switch is on and saved. Resolve
+  any pending approval, question or plan review first. If you changed the settings
+  in another tab, refresh this page.
 - **A prediction still comes out as one line in Max mode:** `allowMultiline` is
   off, `maxSuggestionChars` was lowered below the default, or the model chose a
   single line, which is allowed.
@@ -348,9 +358,7 @@ plugin row or turn off `predictOnActivate` to stop the extra calls.
   ran and what failed, never the command's stdout or a diff body. It covers the
   latest answer's turn only; older activity is already reflected in what the
   assistant said.
-- The Max mode switches that affect what the browser sends (`smartPack`,
-  `includeToolActivity`) are read once per mount, so changing them needs a page
-  refresh. The rest apply on the next prediction.
+- Browser-side settings update all composers on the same page, not other tabs.
 - The settings page is plugin-owned rather than a schema-derived Plugin Manager
   form.
 - The settings file is shared by the DSH installation (not per profile).

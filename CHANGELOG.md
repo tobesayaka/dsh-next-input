@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- **Max mode uses the session stage to predict what you might say next.** Plan mode and the goal phase help choose between plausible next steps without overriding the latest exchange. The existing model request gets fixed hints, not the plan text, goal objective, or blocked reason. No new switch or extra model call is needed.
+- **Max predictions pause while the session awaits an approval, answer, or plan review.** The ghost disappears, in-flight predictions are cancelled, and the manual button explains why it is disabled. Once the request is resolved, the usual prediction rules apply again. Changing stages alone does not regenerate a suggestion, and cached suggestions are restored only for a matching stage.
+- Saving or resetting prediction settings updates the composers on the same page without a refresh.
+
 ## 1.1.4
 
 - **The prediction is read out of a JSON object instead of free text.** Asking for "the message only" in prose did not stop the model from answering with its own deliberation — a label, a quoted candidate, then `理由：` and numbered reasons — which landed in the ghost unchanged. The Max-mode prompt now asks for exactly one object, `{"next": "<message>"}`, and the Host reads the message out of any `{"next": string}` object in the reply, tolerating a fenced block or an analysis in front of it. The last matching object wins, because an analysis that quotes an earlier guess puts the real answer after it. A reply with no such object still falls back to the plain text, so a model that ignores the contract behaves exactly as it did before.

@@ -42,14 +42,14 @@ window.__ModuleLoader__.load({
      * publishes the one call it wants exposed under its Session id, and the
      * button looks it up when clicked. The map is keyed by Session because one
      * page can hold the main composer plus a subagent composer in the Sidebar.
-     * @type {Map<string, { busy: boolean, cooling: boolean, running: boolean, ready: boolean, snapshot?: { available: boolean, busy: boolean, cooling: boolean, running: boolean, ready: boolean }, request: () => void }>}
+     * @type {Map<string, { busy: boolean, cooling: boolean, running: boolean, waiting: boolean, ready: boolean, snapshot?: { available: boolean, busy: boolean, cooling: boolean, running: boolean, waiting: boolean, ready: boolean }, request: () => void }>}
      */
     const engines = new Map();
     /** Everyone who renders a manual-trigger button, notified on any engine change. */
     const engineWatchers = new Set();
 
     /** The state every button shows for a Session that has no mounted overlay. */
-    const NO_ENGINE = Object.freeze({ available: false, busy: false, cooling: false, running: false, ready: false });
+    const NO_ENGINE = Object.freeze({ available: false, busy: false, cooling: false, running: false, waiting: false, ready: false });
 
     /** Tell every button to re-read its engine. Never throws into a caller. */
     function publishEngines() {
@@ -78,12 +78,13 @@ window.__ModuleLoader__.load({
       if (record === undefined) return NO_ENGINE;
       const busy = record.busy === true;
       const running = record.running === true;
+      const waiting = record.waiting === true;
       const ready = record.ready === true;
       const cooling = record.cooling === true;
       const previous = record.snapshot;
       if (previous === undefined || previous.busy !== busy || previous.running !== running
-        || previous.ready !== ready || previous.cooling !== cooling) {
-        record.snapshot = { available: true, busy, cooling, running, ready };
+        || previous.ready !== ready || previous.cooling !== cooling || previous.waiting !== waiting) {
+        record.snapshot = { available: true, busy, cooling, running, waiting, ready };
       }
       return record.snapshot;
     }
@@ -642,6 +643,58 @@ window.__ModuleLoader__.load({
         || card.querySelector('[contenteditable]:not([contenteditable="false"])');
     }
 
+    // A save must reach every mounted composer, even during its initial GET.
+    const settingsListeners = new Set();
+
+    function usePredictionSettings() {
+      const [settings, setSettings] = React.useState(null);
+      React.useEffect(() => {
+        const controller = new AbortController();
+        const timeout = window.setTimeout(() => {
+          controller.abort();
+          setSettings({});
+        }, 3000);
+        const onSave = (values) => {
+          window.clearTimeout(timeout);
+          controller.abort();
+          setSettings(values);
+        };
+        settingsListeners.add(onSave);
+        void (async () => {
+          let values;
+          try {
+            const response = await fetch(SETTINGS_ROUTE + '?packing=1', { signal: controller.signal });
+            if (response.ok) values = (await response.json()).values;
+          } catch {
+            // A failed read retains the pre-Max packing behaviour.
+          }
+          window.clearTimeout(timeout);
+          if (!controller.signal.aborted) setSettings(values ?? {});
+        })();
+        return () => {
+          window.clearTimeout(timeout);
+          controller.abort();
+          settingsListeners.delete(onSave);
+        };
+      }, []);
+      return settings;
+    }
+
+    function usePredictionStage(props, maxMode) {
+      const useProjection = props.useProjection ?? (() => undefined);
+      const useSessionStatus = props.useSessionStatus ?? (() => false);
+      // Plan.pending means a mode toggle is in progress, not a review request.
+      const plan = useProjection('plan', (value) => maxMode && value != null && (value.pending ? !value.active : value.active));
+      const goal = useProjection('goal', (value) => maxMode ? value?.phase : undefined);
+      // If settings failed to load, avoid guessing over a live request. A
+      // confirmed ordinary-mode composer never pauses on these signals.
+      const waiting = useSessionStatus((statuses) => maxMode !== false && statuses.get(props.sessionId)?.pendingInteraction != null);
+      if (waiting) return 'waiting';
+      if (maxMode !== true) return '';
+      const phase = ['active', 'paused', 'blocked', 'complete'].includes(goal) ? goal : '';
+      return [plan && 'plan', phase].filter(Boolean).join('+');
+    }
+
     function createComposerNextInput(ctx) {
       return function ComposerNextInput(props) {
       const options = props || {};
@@ -657,6 +710,10 @@ window.__ModuleLoader__.load({
       const draft = useInput((state) => (state !== null && state !== undefined && typeof state.draft === 'string' ? state.draft : ''));
       const phase = useInput((state) => (state !== null && state !== undefined && typeof state.phase === 'string' ? state.phase : 'inert'));
       const running = useSession((state) => (state !== null && state !== undefined && state.running === true));
+      const settings = usePredictionSettings();
+      const stage = usePredictionStage(options, settings?.maxMode);
+      const waiting = stage === 'waiting';
+      const settingsReady = settings !== null;
 
       // Re-read on every locale revision: the dictionaries may register, or the
       // interface language switch, after this entry first rendered. The outlet
@@ -696,12 +753,11 @@ window.__ModuleLoader__.load({
       const routeRef = React.useRef(null);
       // Window-behind retries for one scheduled prediction; reset on schedule.
       const attemptsRef = React.useRef(0);
-      // Max mode switches read once per page from the settings route. The
-      // packing happens in this half, so it needs the Host's values; a failed
-      // read leaves the 0.5.x packing in place.
-      const maxRef = React.useRef(null);
+      const maxRef = React.useRef(settings);
+      const stageRef = React.useRef(stage);
 
-      const [suggestion, setSuggestion] = React.useState(null);
+      const [prediction, setSuggestion] = React.useState(null);
+      const suggestion = !waiting && prediction?.stage === stage ? prediction : null;
       const [box, setBox] = React.useState(null);
       const [fallbackReady, setFallbackReady] = React.useState(false);
       const [restoreTick, setRestoreTick] = React.useState(0);
@@ -737,6 +793,8 @@ window.__ModuleLoader__.load({
       phaseRef.current = phase;
       sessionRef.current = sessionId;
       runningRef.current = running;
+      maxRef.current = settings;
+      stageRef.current = stage;
       suggestionRef.current = suggestion;
       inputActionsRef.current = inputActions;
 
@@ -858,6 +916,7 @@ window.__ModuleLoader__.load({
         // prediction, then dispatch the same send the Send button uses.
         const submitDraft = (attempt = 0) => {
           if (!mountedRef.current || sessionRef.current !== session) return;
+          if (stageRef.current !== current.stage) return;
           if (runningRef.current || phaseRef.current !== 'plain') return;
           if (draftRef.current === '') {
             if (attempt < 2) window.setTimeout(() => submitDraft(attempt + 1), 50);
@@ -888,7 +947,8 @@ window.__ModuleLoader__.load({
        * @param {boolean} [force]
        */
       const generate = async (force = false) => {
-        if (!mountedRef.current) return;
+        const requestStage = stageRef.current;
+        if (!mountedRef.current || maxRef.current === null || requestStage === 'waiting') return;
         // A manual click while one is already running would spend a second call
         // for the same answer, and one inside the cooldown would too: `busyRef`
         // only spans the request itself, which can return in a fraction of a
@@ -941,6 +1001,7 @@ window.__ModuleLoader__.load({
               ...(selection === null ? {} : { selection }),
               sessionId: session,
               answerKey: conversation.answerKey ?? '',
+              ...(requestStage ? { stage: requestStage } : {}),
               messages: conversation.messages,
               ...(conversation.toolActivity === undefined || conversation.toolActivity === ''
                 ? {}
@@ -952,7 +1013,7 @@ window.__ModuleLoader__.load({
           const data = await response.json();
           if (!mountedRef.current || seq !== requestSeqRef.current) return;
           if (draftRef.current !== '' || runningRef.current || phaseRef.current !== 'plain') return;
-          if (sessionRef.current !== session) return;
+          if (sessionRef.current !== session || stageRef.current !== requestStage) return;
           // Any answered call was cached by the Host; a later reload will
           // restore it, so the guard must not block that.
           if (conversation.answerKey !== null) mark({ hit: session + '|' + conversation.answerKey });
@@ -962,6 +1023,7 @@ window.__ModuleLoader__.load({
           if (text === '') return;
           setSuggestion({
             text,
+            stage: requestStage,
             sessionId: session,
             enterToSend: data.enterToSend === true,
             answerKey: conversation.answerKey,
@@ -1028,7 +1090,7 @@ window.__ModuleLoader__.load({
         const sessions = ctx.get('sessions');
         const conversation = readConversation(sessions, session, maxRef.current);
         const last = conversation.messages[conversation.messages.length - 1];
-        const ready = conversation.model !== null && last !== undefined && last.role === 'assistant';
+        const ready = settingsReady && conversation.model !== null && last !== undefined && last.role === 'assistant';
         // One stable record per Session, mutated in place. The button holds the
         // published snapshot; replacing the record object on every re-read would
         // make the map briefly miss between two runs of this effect.
@@ -1038,6 +1100,7 @@ window.__ModuleLoader__.load({
             busy: false,
             cooling: false,
             running: false,
+            waiting: false,
             ready: false,
             request: () => manualRequestRef.current(),
           };
@@ -1046,6 +1109,7 @@ window.__ModuleLoader__.load({
         record.busy = busy;
         record.cooling = cooling;
         record.running = running;
+        record.waiting = waiting;
         record.ready = ready;
         engines.set(session, record);
         publishEngines();
@@ -1054,7 +1118,7 @@ window.__ModuleLoader__.load({
         // disabled after an answer until some unrelated state changed. Bounded to
         // six scans (about 1.2 s), and only while the composer has no settled
         // answer: an already-ready answer or a running turn stops it at once.
-        if (!ready && !running && engineRetryRef.current < 6) {
+        if (settingsReady && !waiting && !ready && !running && engineRetryRef.current < 6) {
           engineRetryRef.current += 1;
           const timer = window.setTimeout(() => setEngineTick((value) => value + 1), 200);
           return () => window.clearTimeout(timer);
@@ -1063,7 +1127,7 @@ window.__ModuleLoader__.load({
         // turn starts its own window instead of inheriting an exhausted one.
         engineRetryRef.current = 0;
         return undefined;
-      }, [sessionId, busy, cooling, running, restoreTick, engineTick]);
+      }, [sessionId, busy, cooling, running, waiting, settingsReady, restoreTick, engineTick]);
 
       // The record leaves the map with the component, not with every re-read:
       // a Session switch or an unmount is what makes the button unavailable.
@@ -1077,36 +1141,23 @@ window.__ModuleLoader__.load({
         };
       }, [sessionId]);
 
-      // Read the Max mode switches once per mount. Packing happens here, so the
-      // Host's values have to reach this half; a failed read keeps `null`, and
-      // every prediction falls back to the 0.5.x packing.
-      React.useEffect(() => {
-        let cancelled = false;
-        void (async () => {
-          try {
-            const response = await fetch(SETTINGS_ROUTE);
-            const data = await response.json().catch(() => null);
-            if (cancelled || data === null || data.values === undefined || data.values === null) return;
-            maxRef.current = {
-              maxMode: data.values.maxMode === true,
-              smartPack: data.values.smartPack === true,
-              includeToolActivity: data.values.includeToolActivity === true,
-              maxContextChars: data.values.maxContextChars,
-              maxMessages: data.values.maxMessages,
-            };
-          } catch {
-            // Keep the fallback packing.
-          }
-        })();
-        return () => {
-          cancelled = true;
-        };
-      }, []);
+      // A pending request owns the next user action. A stage change never
+      // schedules a replacement call for an answer we already predicted.
+      React.useLayoutEffect(() => {
+        if (waiting || abortRef.current !== null) cancelPending();
+        // Recheck the cache when returning from a review, even for the same
+        // stage. Keep the answer key so this cannot buy another prediction.
+        if (lookupRef.current !== null) lookupRef.current.stage = null;
+        clearSuggestion();
+      }, [stage]);
 
       // A completed turn is the trigger. New turns and Session switches cancel
       // work; a non-empty draft means the user already knows what to type.
       React.useEffect(() => {
         const previous = previousRef.current;
+        // Defer a turn-end edge until settings and the user's response are in.
+        // A session switch still discards the old edge immediately.
+        if ((!settingsReady || waiting) && !running && previous.sessionId === sessionId) return;
         previousRef.current = { sessionId, running };
 
         if (previous.sessionId !== sessionId) {
@@ -1125,7 +1176,7 @@ window.__ModuleLoader__.load({
           restoreRetryRef.current = 0;
           return;
         }
-        if (previous.running && draftRef.current === '' && phaseRef.current === 'plain') {
+        if (previous.running && !waiting && draftRef.current === '' && phaseRef.current === 'plain') {
           const conversation = readConversation(ctx.get('sessions'), sessionId);
           const answerId = conversation.answerKey === null ? null : sessionId + '|' + conversation.answerKey;
           const marks = readMarks();
@@ -1138,7 +1189,7 @@ window.__ModuleLoader__.load({
           if (answerId !== null) mark({ routed: answerId });
           schedule(SETTLE_DELAY_MS);
         }
-      }, [running, sessionId]);
+      }, [running, sessionId, settingsReady, waiting]);
 
       React.useEffect(() => {
         if (draft !== '' || phase !== 'plain') {
@@ -1151,7 +1202,7 @@ window.__ModuleLoader__.load({
       // answer. The Host cache survives page reloads, port changes, remounts,
       // and multiple tabs; it is the single source of truth.
       React.useEffect(() => {
-        if (draft !== '' || phase !== 'plain' || running) return undefined;
+        if (!settingsReady || waiting || draft !== '' || phase !== 'plain' || running) return undefined;
         if (suggestionRef.current !== null) return undefined;
         const sessions = ctx.get('sessions');
         const conversation = readConversation(sessions, sessionId);
@@ -1175,7 +1226,8 @@ window.__ModuleLoader__.load({
         // the Host finishes it and caches it before its client gives up ~25s in.
         const startedAt = marks.key === key ? Number(marks.t0) : NaN;
         if (Number.isFinite(startedAt) && Date.now() - startedAt < RELOAD_GUARD_MS) return undefined;
-        if (lookupRef.current === key || lookupInFlightRef.current === key) return undefined;
+        const checked = lookupRef.current?.key === key;
+        if ((checked && lookupRef.current.stage === stage) || lookupInFlightRef.current === key) return undefined;
         // The turn-end path already schedules or runs a prediction; do not
         // duplicate it with an activation lookup.
         if (timerRef.current !== 0 || abortRef.current !== null) return undefined;
@@ -1183,16 +1235,18 @@ window.__ModuleLoader__.load({
         const controller = new AbortController();
         let cancelled = false;
         const query = new URLSearchParams({ sessionId, answerKey: conversation.answerKey });
+        if (stage) query.set('stage', stage);
         void (async () => {
           try {
             const response = await fetch(CACHE_ROUTE + '?' + query.toString(), { signal: controller.signal });
             const data = await response.json().catch(() => null);
-            if (cancelled || sessionRef.current !== sessionId) return;
+            if (cancelled || sessionRef.current !== sessionId || stageRef.current !== stage) return;
             if (draftRef.current !== '' || phaseRef.current !== 'plain' || runningRef.current) return;
-            lookupRef.current = key;
+            lookupRef.current = { key, stage };
             if (data !== null && typeof data.suggestion === 'string' && data.suggestion !== '') {
               setSuggestion({
                 text: data.suggestion,
+                stage,
                 sessionId,
                 enterToSend: data.enterToSend === true,
                 answerKey: conversation.answerKey,
@@ -1200,7 +1254,7 @@ window.__ModuleLoader__.load({
               return;
             }
             if (data !== null && data.dismissed === true) return;
-            if (data !== null && data.predictOnActivate === true) {
+            if (!checked && data !== null && data.predictOnActivate === true) {
               mark({ routed: key });
               schedule(50);
             }
@@ -1217,7 +1271,7 @@ window.__ModuleLoader__.load({
           controller.abort();
           if (lookupInFlightRef.current === key) lookupInFlightRef.current = null;
         };
-      }, [sessionId, draft, phase, running, restoreTick]);
+      }, [sessionId, draft, phase, running, restoreTick, settingsReady, stage]);
 
       React.useEffect(() => {
         mountedRef.current = true;
@@ -1789,10 +1843,11 @@ window.__ModuleLoader__.load({
         // composer-state half it can read itself.
         const mounted = engine.available === true;
         const writable = draft === '' && phase === 'plain';
-        const ready = mounted && engine.ready === true && engine.running !== true && writable;
+        const ready = mounted && engine.ready === true && !engine.waiting && engine.running !== true && writable;
         const disabled = !ready || engine.busy === true || engine.cooling === true;
         const label = !mounted
           ? t('predictUnavailable')
+          : engine.waiting ? t('predictWaiting')
           : engine.running === true ? t('predictRunning')
             : engine.ready !== true ? t('predictNotReady')
               : !writable ? t('predictComposerBusy')
@@ -2123,6 +2178,7 @@ window.__ModuleLoader__.load({
               setError(errorText(data));
               return;
             }
+            for (const notify of settingsListeners) notify(data.values);
             setForm(toForm(data.values));
             setSaved(true);
           } catch {
@@ -2147,6 +2203,7 @@ window.__ModuleLoader__.load({
               setError(t('saveFailed'));
               return;
             }
+            for (const notify of settingsListeners) notify(data.values);
             setForm(toForm(data.values));
             setSaved(true);
           } catch {
@@ -2536,6 +2593,7 @@ window.__ModuleLoader__.load({
         announceEnter: '有可用的下一步输入预测，按 Tab 采纳，或按 Enter 采纳并发送。',
         predictManual: '预测下一句话',
         predictPending: '正在预测…',
+        predictWaiting: '预测已暂停，请先处理当前会话中的请求',
         predictCooling: '刚预测过，稍等一秒再点',
         predictRunning: 'AI 正在回答，等它结束后再预测',
         predictNotReady: '还没有可预测的回答：先等 AI 答完',
@@ -2549,7 +2607,7 @@ window.__ModuleLoader__.load({
         sectionUsage: '用量（累计）',
         sectionMax: 'Max 模式',
         maxModeLabel: '启用 Max 模式',
-        maxModeHint: '对标 Codex 预测的改进，按下面的子项生效。关闭时完全使用当前逻辑，行为不变；此时下面的设置会收起，但已保存的选择会保留，重新打开即恢复。',
+        maxModeHint: '自动参考计划模式和长期目标的状态。等待你审批、回答问题或审核计划时暂停预测。关闭后收起下方设置，保留已保存的选择。',
         maxModeBudgets: '以下四项只在 Max 模式开启时生效；关闭时固定使用 8000 字符 / 24 条 / 512 token / 140 字符。',
         maxModeRangeHint: '可调范围',
         maxModeInert: '这些子项决定预测如何构建；总开关关闭时只保存选择，不生效。',
@@ -2621,6 +2679,7 @@ window.__ModuleLoader__.load({
         announceEnter: 'A next-input prediction is available. Press Tab to accept, or Enter to accept and send.',
         predictManual: 'Predict the next message',
         predictPending: 'Predicting…',
+        predictWaiting: 'Predictions are paused until you respond to the pending request',
         predictCooling: 'Just predicted; wait a second before asking again',
         predictRunning: 'The assistant is still answering; predict after it settles',
         predictNotReady: 'No settled answer to predict yet: wait for the answer',
@@ -2634,7 +2693,7 @@ window.__ModuleLoader__.load({
         sectionUsage: 'Usage (cumulative)',
         sectionMax: 'Max mode',
         maxModeLabel: 'Enable Max mode',
-        maxModeHint: 'The improvements modelled on Codex predictions, each gated below. While off, predictions use the current logic and behaviour does not change; the settings below are then hidden, but the choices you saved are kept and come back when you turn it on.',
+        maxModeHint: 'Uses plan mode and goal status automatically. Predictions pause while an approval, question, or plan review awaits your response. Turning Max off hides the settings below but keeps your saved choices.',
         maxModeBudgets: 'These four apply only while Max mode is on; with it off the prediction uses a fixed 8000 characters / 24 messages / 512 tokens / 140 characters.',
         maxModeRangeHint: 'Range',
         maxModeInert: 'These switches decide how a prediction is built; while the master switch is off they only store the choice.',
@@ -2701,7 +2760,7 @@ window.__ModuleLoader__.load({
       // `label` outside any render, so the copy must come from a live locale
       // service. Waiting for `slots` only is not enough — `slots` is provided
       // before the locale plugin finishes its async apply.
-      inject: ['slots', 'locale'],
+      inject: ['slots', 'locale', 'uiSession.sessionStatus'],
       apply(ctx) {
         // Both baseline languages in one call: the service keeps them for the
         // whole page session and switches between them natively. `inject` names
