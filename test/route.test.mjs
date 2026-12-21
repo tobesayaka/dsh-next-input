@@ -344,8 +344,9 @@ test('rejects a second in-flight prediction for the same session', async () => {
   assert.equal(firstBody.route.source, 'answer');
 });
 
-function cachedRequest(sessionId, answerKey) {
+function cachedRequest(sessionId, answerKey, stage) {
   const query = new URLSearchParams({ sessionId, answerKey });
+  if (stage !== undefined) query.set('stage', stage);
   return new Request('http://127.0.0.1:65488/api/next-input.cached?' + query.toString());
 }
 
@@ -901,4 +902,33 @@ test('the next prompt explains the tool activity block it may receive', async ()
   const off = install(goodStream, { maxMode: false });
   await off.route.fetch(requestFor(conversation));
   assert.doesNotMatch(off.calls[0].options.system, /tool calls the assistant made/u);
+});
+
+test('stage hints only accept known values in Max mode without an extra model call', async () => {
+  for (const config of [{ maxMode: true }, { maxMode: true, promptVariant: 'legacy' }]) {
+    const { route, calls } = install(goodStream, config);
+    assert.equal((await route.fetch(requestFor({ ...conversation, stage: 'plan+blocked' }))).status, 200);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0].options.system, /Plan mode is on/u);
+    assert.match(calls[0].options.system, /goal is blocked/u);
+  }
+
+  const off = install(goodStream, { maxMode: false });
+  await off.route.fetch(requestFor(conversation));
+  await off.route.fetch(requestFor({ ...conversation, stage: 'plan+blocked' }));
+  assert.equal(off.calls[0].options.system, off.calls[1].options.system);
+
+  const invalid = install(goodStream, { maxMode: true });
+  await invalid.route.fetch(requestFor({ ...conversation, stage: 'plan+untrusted text' }));
+  assert.doesNotMatch(invalid.calls[0].options.system, /Session context|untrusted text/u);
+});
+
+test('a cached Max prediction is only restored in the stage that produced it', async () => {
+  const { route, routes, calls } = install(goodStream, { maxMode: true, predictOnActivate: true });
+  assert.equal((await route.fetch(requestFor({ ...conversation, stage: 'plan+active' }))).status, 200);
+  const cache = routes.get('/api/next-input.cached');
+  const readStage = async (stage) => (await cache.fetch(cachedRequest('session-1', 'seq:2', stage))).json();
+  assert.deepEqual(await readStage('plan+paused'), { cached: false, predictOnActivate: false });
+  assert.equal((await readStage('plan+active')).suggestion, 'Run the uploader tests.');
+  assert.equal(calls.length, 1);
 });

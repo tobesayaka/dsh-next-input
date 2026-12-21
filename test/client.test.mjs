@@ -331,8 +331,8 @@ test('reads the Session model selection from the modelSelection projection', () 
 
 test('the copy and the settings labels follow the DSH locale service', () => {
   const client = loadClient(makeStorage());
-  // `locale` is an injected dependency: the service is there before apply runs.
-  assert.deepEqual(Array.from(client.inject), ['slots', 'locale']);
+  // Both services must be ready before the composer slots can use their hooks.
+  assert.deepEqual(Array.from(client.inject), ['slots', 'locale', 'uiSession.sessionStatus']);
 
   const dicts = new Map();
   let revision = 0;
@@ -767,12 +767,25 @@ test('an absolute tool path is shortened to match how the transcript names it', 
 
 /**
  * A React stand-in that behaves enough like the real one for the overlay: hook
- * slots survive a re-render, `useSyncExternalStore` reads its selector, and
- * effects are re-run after each render (with their cleanups).
+ * slots survive a re-render per component, `useSyncExternalStore` reads its
+ * selector, and effects re-run only when their dependencies change.
  */
 function hookHarness() {
-  const hooks = { slots: [], effects: [] };
+  const instances = new Map();
+  let hooks;
   let cursor = 0;
+  function queueEffect(fn, deps, queue) {
+    const index = cursor++;
+    const prior = hooks.slots[index];
+    if (deps !== undefined && prior?.deps?.length === deps.length
+      && deps.every((value, offset) => Object.is(value, prior.deps[offset]))) return;
+    const slot = { deps, cleanup: prior?.cleanup };
+    hooks.slots[index] = slot;
+    queue.push(() => {
+      if (typeof slot.cleanup === 'function') slot.cleanup();
+      slot.cleanup = fn();
+    });
+  }
   const api = {
     Fragment: Symbol('Fragment'),
     createElement(type, props, ...children) {
@@ -793,11 +806,11 @@ function hookHarness() {
         slot.value = typeof next === 'function' ? next(slot.value) : next;
       }];
     },
-    useEffect(fn) {
-      hooks.effects.push(fn);
+    useEffect(fn, deps) {
+      queueEffect(fn, deps, hooks.effects);
     },
-    useLayoutEffect(fn) {
-      hooks.effects.push(fn);
+    useLayoutEffect(fn, deps) {
+      queueEffect(fn, deps, hooks.layoutEffects);
     },
     useSyncExternalStore(subscribe, getSnapshot) {
       return getSnapshot();
@@ -811,17 +824,16 @@ function hookHarness() {
   };
   return {
     api,
-    /** Render once, then run every effect this render produced. */
+    /** Render once, then run the layout and passive effects for this commit. */
     render(component, props) {
+      if (!instances.has(component)) instances.set(component, { slots: [] });
+      hooks = instances.get(component);
       cursor = 0;
       hooks.effects = [];
+      hooks.layoutEffects = [];
       const tree = component(props);
-      const cleanups = [];
-      for (const effect of hooks.effects) {
-        const cleanup = effect();
-        if (typeof cleanup === 'function') cleanups.push(cleanup);
-      }
-      return { tree, cleanups };
+      for (const effect of [...hooks.layoutEffects, ...hooks.effects]) effect();
+      return { tree };
     },
   };
 }
@@ -869,10 +881,11 @@ function predictionClient(fetchImpl, options = {}) {
     },
     /** Run every pending callback, including the ones they schedule. */
     async flush(limit = 50) {
+      await new Promise((resolve) => setImmediate(resolve));
       for (let round = 0; round < limit && timers.size > 0; round += 1) {
-        const pending = [...timers.entries()];
-        timers.clear();
-        for (const [, entry] of pending) entry.fn();
+        const [id, entry] = [...timers].sort((a, b) => a[1].ms - b[1].ms)[0];
+        timers.delete(id);
+        entry.fn();
         await new Promise((resolve) => setImmediate(resolve));
       }
     },
@@ -965,6 +978,7 @@ test('a manual click predicts an answer the page already predicted', async () =>
   // Mount the overlay so it publishes an engine for this Session.
   react.render(overlay, props);
   await clock.flush();
+  react.render(overlay, props);
   const button = () => react.render(trigger, buttonProps).tree.children.find((child) => child.type === 'button');
 
   assert.equal(button().props.disabled, false, 'a settled answer makes the button live');
@@ -981,7 +995,52 @@ test('a manual click predicts an answer the page already predicted', async () =>
 
   // Drain the cooldown, then click again: only the manual path gets here.
   await clock.flush();
+  react.render(overlay, props);
   button().props.onClick();
   await clock.flush();
   assert.equal(calls.length, 2, 'a manual click ignores the page-local "already predicted" guards');
 });
+
+for (const maxMode of [true, false]) {
+  test(`pending interaction ${maxMode ? 'defers Max predictions' : 'does not pause ordinary predictions'}`, async () => {
+    const requests = [];
+    const { react, registrations, clock } = predictionClient(async (url, init) => {
+      if (String(url).includes('next-input.settings')) {
+        return { ok: true, json: async () => ({ values: { maxMode } }) };
+      }
+      if (String(url).includes('next-input.predict')) {
+        requests.push(JSON.parse(init.body));
+        return { ok: true, json: async () => ({ suggestion: 'revise the plan' }) };
+      }
+      return { ok: true, json: async () => ({ cached: false, predictOnActivate: false }) };
+    });
+    const overlay = registrations.find((entry) => entry.options.name === 'conversation.input.overlay').component;
+    const trigger = registrations.find((entry) => entry.options.name === 'conversation.input.left').component;
+    let running = true;
+    let pending = true;
+    const props = {
+      sessionId: 'session-1',
+      useInput: (select) => select({ draft: '', phase: 'plain' }),
+      useSession: (select) => select({ running }),
+      useProjection: (key, select) => select(key === 'plan'
+        ? { pending: true, active: false, text: 'private plan text' }
+        : { phase: 'paused', objective: 'private objective' }),
+      useSessionStatus: (select) => select(new Map([['session-1', { pendingInteraction: pending ? {} : undefined }]])),
+    };
+    react.render(overlay, props);
+    await clock.flush();
+    running = false;
+    react.render(overlay, props);
+    const button = react.render(trigger, props).tree.children.find((child) => child.type === 'button');
+    assert.equal(button.props.disabled, maxMode);
+    await clock.flush();
+    assert.equal(requests.length, maxMode ? 0 : 1);
+
+    pending = false;
+    react.render(overlay, props);
+    await clock.flush();
+    assert.equal(requests.length, 1, 'at most one prediction for this turn');
+    assert.equal(requests[0].stage, maxMode ? 'plan+paused' : undefined);
+    assert.doesNotMatch(JSON.stringify(requests), /private plan text|private objective/u);
+  });
+}
